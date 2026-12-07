@@ -146,13 +146,35 @@ def main():
         if training_args.label_smoothing_factor <= 0:
             raise ValueError("MTL hanya diimplementasikan di jalur label smoothing (train_m1.sh memakai 0.1)")
         ModelClass = MBartForAMRParsingMTL
+        if getattr(config, "m4w", False) and mtl.get("mode") != "wu":
+            raise ValueError("config model berisi m4w=true, tapi MTL_MODE bukan 'wu'")
         config.mtl_n_rels = mtl["n_rels"]
         config.mtl_arc_dim = mtl["arc_dim"]
         config.mtl_rel_dim = mtl["rel_dim"]
         config.mtl_dropout = mtl["dropout"]
-        print(f"[MTL] aktif: lambda {mtl['lambda']}, warm-up {mtl['lambda_warmup']} step, "
-              f"lr head {mtl['head_lr']}, {mtl['n_rels']} label")
+        if mtl.get("mode") == "wu":
+            from model_interface.modeling_m4w import MBartForAMRParsingWu
+            ModelClass = MBartForAMRParsingWu
+            config.m4w = True
+            config.m4w_dep_layers = mtl["dep_layers"]
+            config.m4w_share_layers = mtl["share_layers"]
+            print(f"[M4w] aktif (Wu dkk. 2021): encoder dependensi {mtl['dep_layers']} lapis, "
+                  f"{mtl['share_layers']} lapis bawah diikat soft, attention fusion, "
+                  f"L = L_amr + {mtl['lambda']}*L_dep^2 + {mtl['lambda_theta']}*L_theta, "
+                  f"lr head/fusion {mtl['head_lr']}, {mtl['n_rels']} label")
+        else:
+            print(f"[MTL] aktif: lambda {mtl['lambda']}, warm-up {mtl['lambda_warmup']} step, "
+                  f"lr head {mtl['head_lr']}, {mtl['n_rels']} label")
+    elif getattr(config, "m4w", False):
+        if training_args.do_train:
+            raise ValueError("config model berisi m4w=true tapi MTL tidak aktif -- training M4w butuh MTL=1 MTL_MODE=wu")
+        # evaluasi/prediksi checkpoint M4w: encoder dependensi + fusion ikut dipakai saat inferensi
+        from model_interface.modeling_m4w import MBartForAMRParsingWu
+        ModelClass = MBartForAMRParsingWu
+        print(f"[M4w] evaluasi memakai kelas M4w (dari config): encoder dependensi "
+              f"{config.m4w_dep_layers} lapis + attention fusion")
 
+    is_m4w = getattr(config, "m4w", False)
     model = ModelClass.from_pretrained(
         model_args.model_name_or_path,
         from_tf=bool(".ckpt" in model_args.model_name_or_path),
@@ -160,7 +182,24 @@ def main():
         cache_dir=model_args.cache_dir,
         revision=model_args.model_revision,
         use_auth_token=True if model_args.use_auth_token else None,
+        **({"output_loading_info": True} if is_m4w else {}),
     )
+    if is_m4w:
+        from model_interface.modeling_m4w import M4W_PREFIXES
+        model, load_info = model
+        milik = {k for k in model.state_dict() if k.startswith(M4W_PREFIXES)}
+        hilang = {k for k in load_info["missing_keys"] if k.startswith(M4W_PREFIXES)}
+        if hilang and hilang != milik:
+            raise ValueError(f"checkpoint memuat SEBAGIAN bobot M4w ({len(milik) - len(hilang)} dari {len(milik)}) "
+                             f"-- contoh yang hilang: {sorted(hilang)[:5]}")
+        if hilang:
+            if not training_args.do_train:
+                raise ValueError(f"{model_args.model_name_or_path} tidak berisi bobot M4w -- bukan checkpoint M4w terlatih")
+            model.m4w_init_from_amr_encoder()
+            print(f"[M4w] modul baru diinisialisasi: encoder dependensi <- lapis 1..{config.m4w_dep_layers} "
+                  f"encoder mBART, fusion = identitas, head = init M3/M4 (sesi resume menimpanya dari checkpoint)")
+        else:
+            print(f"[M4w] bobot M4w dimuat dari checkpoint ({len(milik)} tensor)")
 
     model.resize_token_embeddings(len(tokenizer))
 

@@ -193,14 +193,19 @@ class Seq2SeqTrainer(Trainer):
         self.decoder_end_token_id = self.tokenizer.amr_eos_token_id if self.args.task=="text2amr" else self.tokenizer.eos_token_id
         # MTL (M3/M4): None pada M1/M2 -> semua cabang di bawah tidak aktif
         self.mtl = mtl
+        # M4w (MTL_MODE=wu): loss dinamis Wu dkk. (2021); False pada M3/M4/M4b -> cabang lama persis
+        self.mtl_wu = mtl is not None and mtl.get("mode") == "wu"
         self._mtl_reset_acc()
 
     # ------------------------------ MTL ------------------------------
     def _mtl_reset_acc(self):
         self._mtl_acc = None
         self._mtl_n = 0
+        self._mtl_theta = 0.0
 
     def _mtl_encoder_scale(self):
+        if self.mtl_wu:
+            return 1.0
         w = self.mtl["lambda_warmup"]
         return 1.0 if w <= 0 else min(1.0, self.state.global_step / float(w))
 
@@ -216,6 +221,12 @@ class Seq2SeqTrainer(Trainer):
             logs["dep_las"] = round(tot[1] / max(tot[2], 1.0), 4)
             logs["mtl_lambda"] = self.mtl["lambda"]
             logs["mtl_enc_scale"] = round(self._mtl_encoder_scale(), 4)
+            if self.mtl_wu:
+                # bobot efektif gradien L_dep pada loss dinamis: d(lambda*L^2)/dL = 2*lambda*L
+                logs["mtl_w_eff"] = round(2.0 * self.mtl["lambda"] * a[1], 5)
+                logs["loss_theta"] = round(float(self._mtl_theta) / self._mtl_n, 6)
+                if torch.cuda.is_available():
+                    logs["gpu_mem_puncak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
             self._mtl_reset_acc()
         super().log(logs)
         
@@ -232,7 +243,10 @@ class Seq2SeqTrainer(Trainer):
             no_decay = ["bias", "LayerNorm.weight"]
             # MTL: parameter head dipisah ke group dengan lr sendiri; parameter bersama tetap persis
             # seperti M1/M2 (lr = --learning_rate). Tanpa MTL, is_head selalu False -> identik.
-            is_head = (lambda n: self.mtl is not None and n.startswith("dep_head."))
+            # M4w: attention fusion juga parameter BARU (acak) -> ikut lr head. Encoder dependensi
+            # disalin dari lapis pralatih -> tetap lr fine-tuning, seperti encoder AMR.
+            head_prefix = ("dep_head.", "dep_fusion.") if self.mtl_wu else ("dep_head.",)
+            is_head = (lambda n: self.mtl is not None and n.startswith(head_prefix))
             optimizer_grouped_parameters = [
                 {
                     "params": [
@@ -262,6 +276,9 @@ class Seq2SeqTrainer(Trainer):
                 ]
                 n_head = sum(p.numel() for p in head_decay + head_nodecay)
                 print(f"[MTL] param group head: {n_head:,} parameter, lr {self.mtl['head_lr']}")
+                if self.mtl_wu:
+                    n_dep = sum(p.numel() for n, p in opt_model.named_parameters() if n.startswith("dep_encoder."))
+                    print(f"[M4w] encoder dependensi: {n_dep:,} parameter, lr {self.args.learning_rate} (= lr fine-tuning)")
 
             optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args)
 
@@ -389,7 +406,14 @@ class Seq2SeqTrainer(Trainer):
                 dep_loss = outputs.get("dep_loss", None) if isinstance(outputs, dict) else None
                 if self.mtl is not None and dep_loss is not None:
                     loss_amr = loss
-                    loss = loss_amr + self.mtl["lambda"] * dep_loss
+                    if self.mtl_wu:
+                        # Wu dkk. (2021) pers. 9: L = La + lambda_d*Ld^2 + lambda_theta*L_theta
+                        theta = outputs["theta_loss"]
+                        loss = loss_amr + self.mtl["lambda"] * dep_loss.pow(2) + self.mtl["lambda_theta"] * theta
+                        if model.training:
+                            self._mtl_theta = self._mtl_theta + theta.detach().float()  # tanpa sinkronisasi GPU
+                    else:
+                        loss = loss_amr + self.mtl["lambda"] * dep_loss
                     if model.training:
                         st = outputs["dep_stats"].detach()
                         cur = torch.stack([loss_amr.detach().float(), dep_loss.detach().float(), st[0], st[1]])
