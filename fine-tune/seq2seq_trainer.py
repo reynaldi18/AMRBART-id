@@ -223,7 +223,9 @@ class Seq2SeqTrainer(Trainer):
             logs["mtl_enc_scale"] = round(self._mtl_encoder_scale(), 4)
             if self.mtl_wu:
                 # bobot efektif gradien L_dep pada loss dinamis: d(lambda*L^2)/dL = 2*lambda*L
-                logs["mtl_w_eff"] = round(2.0 * self.mtl["lambda"] * a[1], 5)
+                # (loss statis, M4w-statis: lambda tetap)
+                w_eff = self.mtl["lambda"] if self.mtl["loss_form"] == "statis" else 2.0 * self.mtl["lambda"] * a[1]
+                logs["mtl_w_eff"] = round(w_eff, 5)
                 logs["loss_theta"] = round(float(self._mtl_theta) / self._mtl_n, 6)
                 if torch.cuda.is_available():
                     logs["gpu_mem_puncak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
@@ -409,7 +411,9 @@ class Seq2SeqTrainer(Trainer):
                     if self.mtl_wu:
                         # Wu dkk. (2021) pers. 9: L = La + lambda_d*Ld^2 + lambda_theta*L_theta
                         theta = outputs["theta_loss"]
-                        loss = loss_amr + self.mtl["lambda"] * dep_loss.pow(2) + self.mtl["lambda_theta"] * theta
+                        # M4w-statis: suku tugas bantu tidak dikuadratkan
+                        dep_term = dep_loss if self.mtl["loss_form"] == "statis" else dep_loss.pow(2)
+                        loss = loss_amr + self.mtl["lambda"] * dep_term + self.mtl["lambda_theta"] * theta
                         if model.training:
                             self._mtl_theta = self._mtl_theta + theta.detach().float()  # tanpa sinkronisasi GPU
                     else:

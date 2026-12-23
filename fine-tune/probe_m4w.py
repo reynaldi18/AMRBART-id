@@ -39,6 +39,8 @@ ap.add_argument("--src-len", type=int, default=400)
 ap.add_argument("--tgt-len", type=int, default=1024)
 ap.add_argument("--batch", type=int, default=5)
 ap.add_argument("--head-lr", type=float, default=1e-4)
+ap.add_argument("--fusion", type=int, choices=(0, 1), default=1, help="0 = M4w-share")
+ap.add_argument("--loss-form", choices=("dinamis", "statis"), default="dinamis", help="statis = M4w-statis")
 ap.add_argument("--skip-identitas", action="store_true")
 ap.add_argument("--skip-memori", action="store_true")
 a = ap.parse_args()
@@ -49,6 +51,8 @@ tok = AMRBartTokenizer.from_pretrained(a.model)
 cfg = AutoConfig.from_pretrained(a.model)
 cfg.mtl_n_rels, cfg.mtl_arc_dim, cfg.mtl_rel_dim, cfg.mtl_dropout = n_rels, 500, 100, 0.33
 cfg.m4w, cfg.m4w_dep_layers, cfg.m4w_share_layers = True, a.dep_layers, a.share_layers
+cfg.m4w_fusion = bool(a.fusion)
+print(f"[probe] varian: fusion {'ya' if a.fusion else 'TIDAK (M4w-share)'}, loss {a.loss_form}")
 
 t0 = time.time()
 wu, info = MBartForAMRParsingWu.from_pretrained(a.model, config=cfg, output_loading_info=True)
@@ -136,7 +140,7 @@ if not a.skip_memori:
             o = wu(input_ids=inp, decoder_input_ids=dec_in, dep_heads=heads, dep_rels=rels)
             lp = torch.log_softmax(o.logits.float(), dim=-1)
             l_amr = -lp.gather(-1, lab.unsqueeze(-1)).mean()
-            loss = l_amr + 0.01 * o.dep_loss.pow(2) + 0.01 * o.theta_loss
+            loss = l_amr + 0.01 * (o.dep_loss if a.loss_form == "statis" else o.dep_loss.pow(2)) + 0.01 * o.theta_loss
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.step(opt)

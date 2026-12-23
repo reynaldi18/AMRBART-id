@@ -19,7 +19,7 @@ from model_interface.modeling_bart import MBartForConditionalGeneration as BartF
 from model_interface.tokenization_bart import AMRBartTokenizer
 from common.options import DataTrainingArguments, ModelArguments, Seq2SeqTrainingArguments
 from common.utils import smart_emb_init, calculate_smatch
-from common.mtl_config import get_mtl_config
+from common.mtl_config import get_mtl_config, cek_resume_wu
 from filelock import FileLock
 from transformers import (
     AutoConfig,
@@ -158,9 +158,13 @@ def main():
             config.m4w = True
             config.m4w_dep_layers = mtl["dep_layers"]
             config.m4w_share_layers = mtl["share_layers"]
+            config.m4w_fusion = mtl["fusion"]
+            if last_checkpoint is not None:
+                cek_resume_wu(mtl, os.path.join(training_args.output_dir, "mtl_config.json"))
             print(f"[M4w] aktif (Wu dkk. 2021): encoder dependensi {mtl['dep_layers']} lapis, "
-                  f"{mtl['share_layers']} lapis bawah diikat soft, attention fusion, "
-                  f"L = L_amr + {mtl['lambda']}*L_dep^2 + {mtl['lambda_theta']}*L_theta, "
+                  f"{mtl['share_layers']} lapis bawah diikat soft, "
+                  f"{'attention fusion' if mtl['fusion'] else 'TANPA attention fusion (M4w-share)'}, "
+                  f"L = L_amr + {mtl['lambda']}*L_dep{'^2' if mtl['loss_form'] == 'dinamis' else ' (statis)'} + {mtl['lambda_theta']}*L_theta, "
                   f"lr head/fusion {mtl['head_lr']}, {mtl['n_rels']} label")
         else:
             print(f"[MTL] aktif: lambda {mtl['lambda']}, warm-up {mtl['lambda_warmup']} step, "
@@ -172,7 +176,9 @@ def main():
         from model_interface.modeling_m4w import MBartForAMRParsingWu
         ModelClass = MBartForAMRParsingWu
         print(f"[M4w] evaluasi memakai kelas M4w (dari config): encoder dependensi "
-              f"{config.m4w_dep_layers} lapis + attention fusion")
+              f"{config.m4w_dep_layers} lapis + "
+              + ("attention fusion" if getattr(config, "m4w_fusion", True)
+                 else "TANPA fusion (M4w-share: encoder dependensi tidak dihitung saat inferensi)"))
 
     is_m4w = getattr(config, "m4w", False)
     model = ModelClass.from_pretrained(

@@ -28,6 +28,10 @@ Inisialisasi modul baru TIDAK terjadi di __init__ (from_pretrained menimpa Linea
 dengan init normal). main.py memanggil m4w_init_from_amr_encoder() bila checkpoint yang dimuat
 belum punya bobot M4w (titik awal mbart-concat-pretrained). Saat resume, Trainer menimpa semua
 bobot dengan isi checkpoint; saat evaluasi, bobot M4w dimuat dari checkpoint terlatih.
+
+Ablation M4w-share (config.m4w_fusion = False): fusion tidak dipanggil, decoder membaca h^a. Modul
+dep_fusion tetap dibuat (urutan bilangan acak init head sama dengan M4w) tetapi tidak pernah menerima
+gradien. Encoder dependensi hanya dihitung saat L_dep dibutuhkan, jadi inferensi = mBART biasa.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -194,8 +198,11 @@ class MBartForAMRParsingWu(MBartForConditionalGeneration):
         # gradient checkpointing mengikuti decoder (_set_gradient_checkpointing repo ini hanya
         # menyalakannya di decoder; encoder AMR sendiri tidak di-checkpoint)
         ckpt = self.training and getattr(self.model.decoder, "gradient_checkpointing", False)
-        h_d = self.dep_encoder(self._shared_embedding(input_ids), ext, grad_ckpt=ckpt)
-        fused = self.dep_fusion(h_a, h_d, ext)
+        pakai_fusion = getattr(self.config, "m4w_fusion", True)
+        h_d = None
+        if pakai_fusion or want_dep:
+            h_d = self.dep_encoder(self._shared_embedding(input_ids), ext, grad_ckpt=ckpt)
+        fused = self.dep_fusion(h_a, h_d, ext) if pakai_fusion else h_a
         return M4wEncoderOutput(
             last_hidden_state=fused,
             hidden_states=enc_out.hidden_states,
